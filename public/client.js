@@ -49,6 +49,38 @@ let vadActive = false,
 let recordingChunks = [];
 let isPlayingAudio = false;
 let recordingStartTime = 0;
+let voicedSeconds = 0;
+let listenAfter = 0;
+let session;
+const active = signal => signal && !signal.aborted;
+
+function clearExchange() {
+  hideInterimMessage();
+  recogEl.textContent = '';
+  replyEl.textContent = '';
+}
+
+function stopListening() {
+  session?.abort();
+  vadActive = speaking = isPlayingAudio = false;
+  clearTimeout(silenceTimer);
+  if (processor) processor.onaudioprocess = null;
+  if (mediaRecorder) {
+    mediaRecorder.onstop = mediaRecorder.ondataavailable = null;
+    if (mediaRecorder.state === 'recording') mediaRecorder.stop();
+  }
+  micStream?.getTracks().forEach(track => track.stop());
+  if (audioCtx && audioCtx.state !== 'closed') audioCtx.close().catch(() => {});
+  window.currentAudio?.pause();
+  window.currentAudio = null;
+  recordingChunks = [];
+  clearExchange();
+}
+
+// index.html の開閉処理の後で、閉じたセッションの録音と通信を破棄する。
+document.getElementById('voice-support-toggle').addEventListener('click', () => {
+  if (!document.getElementById('voice-support').classList.contains('active')) stopListening();
+});
 let currentSessionId = localStorage.getItem('kindergarten_session_id') || '';
 let conversationStage = 'initial';
 window.currentAudio = null; // グローバル変数
@@ -133,9 +165,15 @@ startVAD().catch(err => {
 });
 
 async function startVAD() {
+  if (!document.getElementById('voice-support').classList.contains('active')) return;
+  session = new AbortController();
+  const { signal } = session;
+  window.voiceSupportActive = true;
+  vadActive = false;
+  clearExchange();
   statusEl.textContent = '🎤 マイク準備中…';
   try {
-    micStream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
@@ -143,6 +181,11 @@ async function startVAD() {
       },
     });
 
+    if (!active(signal)) {
+      stream.getTracks().forEach(track => track.stop());
+      return;
+    }
+    micStream = stream;
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     const src = audioCtx.createMediaStreamSource(micStream);
     const gain = audioCtx.createGain();
@@ -170,7 +213,9 @@ async function startVAD() {
     }
 
     mediaRecorder.ondataavailable = e => recordingChunks.push(e.data);
-    mediaRecorder.onstop = handleRecordingStop;
+    mediaRecorder.onstop = () => {
+      if (active(signal)) handleRecordingStop(signal);
+    };
 
     statusEl.textContent = '🎧 どうぞお話しください…';
     vadActive = true;
@@ -179,6 +224,9 @@ async function startVAD() {
     // 初回のユーザーインタラクションを保存
     storeUserInteraction(true);
   } catch (err) {
+    if (!active(signal)) return;
+    stopListening();
+    window.voiceSupportActive = false;
     console.error('マイク初期化エラー:', err);
     throw err;
   }
@@ -186,7 +234,7 @@ async function startVAD() {
 
 /* ───────── 発話検知 ───────── */
 function vadMonitor(e) {
-  if (!vadActive || isPlayingAudio) return;
+  if (!vadActive || isPlayingAudio || performance.now() < listenAfter) return;
   const buf = e.inputBuffer.getChannelData(0);
   const vol = Math.sqrt(buf.reduce((s, x) => s + x * x, 0) / buf.length);
   if (vol > 0.015) {
@@ -194,12 +242,14 @@ function vadMonitor(e) {
       speaking = true;
       statusEl.textContent = '📢 発話中…';
       recordingChunks = [];
+      voicedSeconds = 0;
       recordingStartTime = Date.now();
       mediaRecorder.start();
       
       // 発話開始時にユーザーインタラクションを更新
       storeUserInteraction(true);
     }
+    voicedSeconds += buf.length / audioCtx.sampleRate;
     clearTimeout(silenceTimer);
     silenceTimer = setTimeout(stopRecording, 1500); // 1.5秒に延長
   }
@@ -209,24 +259,25 @@ function stopRecording() {
   if (mediaRecorder.state === 'recording') mediaRecorder.stop();
   speaking = false;
   vadActive = false;
-  statusEl.textContent = '🧠 回答中…';
+  statusEl.textContent = '🎧 音声を確認しています…';
 }
 
 /* ───────── 修正: Whisper → GPT → TTS ───────── */
-async function handleRecordingStop() {
+async function handleRecordingStop(signal) {
   const blob = new Blob(recordingChunks, { type: mediaRecorder.mimeType });
 
   safeLog('録音Blobサイズ', blob.size);
 
-  // 録音時間をチェック - 短すぎる場合は処理しない
+  // 録音末尾の無音1.5秒は発話に数えない。短い物音で直前の回答を消さない。
   const duration = (Date.now() - recordingStartTime) / 1000;
-  if (duration < 1.5) {
-    statusEl.textContent = '❌ 発話が短すぎます。もう少し長く話してください。';
+  if (voicedSeconds < 0.18 || !blob.size) {
+    statusEl.textContent = '🎧 どうぞお話しください。';
     vadActive = true;
     return;
   }
 
   try {
+    clearExchange();
     statusEl.textContent = '🧠 発話認識中…';
 
     // Base64エンコード処理
@@ -249,6 +300,7 @@ async function handleRecordingStop() {
     let response;
     try {
       response = await fetch('/.netlify/functions/stt', {
+        signal,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -267,7 +319,14 @@ async function handleRecordingStop() {
 
       if (!response.ok) {
         if (response.status === 422) {
-          throw new Error('音声を認識できませんでした。もう少しはっきり話してください。');
+          if (!active(signal)) return;
+          const reason = await response.json().catch(() => ({}));
+          if (!active(signal)) return;
+          statusEl.textContent = reason.silence
+            ? '🎧 どうぞお話しください。'
+            : '🎧 うまく聞き取れませんでした。もう一度お話しください。';
+          vadActive = true;
+          return;
         } else {
           throw new Error(`STTサーバーエラー: ${response.status} ${response.statusText}`);
         }
@@ -325,28 +384,27 @@ async function handleRecordingStop() {
         throw new Error('STTレスポンスに有効なテキストが含まれていません');
       }
 
-      // テキスト処理と表示
-      let fixedText = recognizedText.replace(
-        /ご視聴ありがとうございました/g,
-        'ご回答ありがとうございました'
-      );
-      recogEl.textContent = `お問合せ内容: ${fixedText}`;
-
-      // AIへの処理を開始
-      await handleAI(recognizedText);
+      if (!active(signal)) return;
+      await handleAI(recognizedText, signal);
     } catch (e) {
+      if (!active(signal)) return;
       safeLog('STT処理エラー', e);
       statusEl.textContent = '❌ 発話認識失敗: ' + (e.message || '不明なエラー');
       vadActive = true;
     }
   } catch (outerError) {
+    if (!active(signal)) return;
     safeLog('音声認識全体エラー', outerError);
     statusEl.textContent = '❌ 発話認識失敗';
     vadActive = true;
   }
 }
 
-async function handleAI(msg) {
+async function handleAI(msg, signal) {
+  if (!active(signal)) return;
+  vadActive = false;
+  clearExchange();
+  recogEl.textContent = `お問合せ内容: ${msg}`;
   try {
     statusEl.textContent = '💭 回答生成中…';
 
@@ -361,6 +419,7 @@ async function handleAI(msg) {
     let aiResponse;
     try {
       const response = await fetch('/.netlify/functions/ai', {
+        signal,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: msg, sessionId: currentSessionId }),
@@ -373,6 +432,7 @@ async function handleAI(msg) {
       }
 
       aiResponse = await response.json();
+      if (!active(signal)) return;
     } catch (aiError) {
       safeLog('AI通信エラー', aiError);
       throw new Error(`AI処理中にエラーが発生: ${aiError.message}`);
@@ -398,9 +458,7 @@ async function handleAI(msg) {
     hideInterimMessage();
 
     // 回答テキストを表示
-    setTimeout(() => {
-      replyEl.textContent = `サポートからの回答: ${aiResponse.reply}`;
-    }, 500);
+    replyEl.textContent = `サポートからの回答: ${aiResponse.reply}`;
 
     // TTS処理開始
     statusEl.textContent = '🔊 回答生成中…';
@@ -414,6 +472,7 @@ async function handleAI(msg) {
     let ttsResponse;
     try {
       const response = await fetch('/.netlify/functions/tts', {
+        signal,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: aiResponse.reply }),
@@ -426,6 +485,7 @@ async function handleAI(msg) {
       }
 
       ttsResponse = await response.json();
+      if (!active(signal)) return;
     } catch (ttsError) {
       safeLog('TTS通信エラー', ttsError);
       throw new Error(`TTS処理中にエラーが発生: ${ttsError.message}`);
@@ -452,6 +512,7 @@ async function handleAI(msg) {
           safeLog('音声再生完了', '再生完了');
         }
       } catch (playError) {
+        if (!active(signal)) return;
         safeLog('音声再生エラー - ボタン表示へフォールバック', playError);
         // 再生エラーの場合はボタンを表示
         showPlayButton(ttsResponse.audioUrl);
@@ -467,13 +528,16 @@ async function handleAI(msg) {
       // 音声なしでも続行
     }
   } catch (e) {
+    if (!active(signal)) return;
     safeLog('AI/TTS処理エラー', e);
     statusEl.textContent = '❌ 回答生成失敗: ' + (e.message || '不明なエラー');
     hideInterimMessage();
   } finally {
-    // 最終状態を更新
-    vadActive = true;
-    statusEl.textContent = '🎧 次の発話を検知します';
+    if (active(signal)) {
+      listenAfter = performance.now() + 450;
+      vadActive = true;
+      if (!statusEl.textContent.startsWith('❌')) statusEl.textContent = '🎧 次の発話を検知します';
+    }
   }
 }
 
@@ -499,115 +563,36 @@ function hideInterimMessage() {
 
 /* ───────── 音声再生 ───────── */
 function playAudio(url) {
+  const signal = session.signal;
+  const audio = new Audio();
+  window.currentAudio = audio;
+  isPlayingAudio = true;
   return new Promise((resolve, reject) => {
-    try {
-      safeLog('音声再生開始処理', { url: url.slice(0, 60) + '…' });
-
-      /* 既存音声を完全停止 */
-      if (isPlayingAudio && window.currentAudio) {
-        try {
-          window.currentAudio.pause();
-        } catch {}
-        window.currentAudio.src = '';
+    let timer;
+    const cancel = () => finish();
+    function finish(error) {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+      audio.onended = audio.onerror = audio.onplaying = null;
+      audio.pause();
+      if (window.currentAudio === audio) {
         window.currentAudio = null;
         isPlayingAudio = false;
       }
-
-      /* 新しい Audio インスタンス */
-      window.currentAudio = new Audio();
-      let lastPos = 0;
-      let idleCount = 0;
-      const MAX_IDLE = 6; // ← ★ idle 緩和 6-8 回
-      const IDLE_TH = 0.1; // ← ★ Δ < 0.1 s で idle 加算
-      const RESET_TH = 0.5; // ← ★ Δ ≥ 0.5 s で idle リセット
-      let progressTimer = null;
-      let backupTimer = null;
-
-      /* 進捗監視 */
-      const startWatch = () => {
-        progressTimer = setInterval(() => {
-          if (!isPlayingAudio) return;
-
-          const cur = window.currentAudio.currentTime;
-          const delta = cur - lastPos;
-
-          if (delta < IDLE_TH) {
-            idleCount++;
-            if (idleCount >= MAX_IDLE) {
-              safeLog('無音停止検出', { cur, idleCount });
-              cleanup(); // 停止処理
-            }
-          } else if (delta >= RESET_TH) {
-            idleCount = 0; // 大きく進んだらカウンタ初期化
-          }
-          lastPos = cur;
-        }, 1000);
-      };
-
-      /* 停止共通処理 */
-      const cleanup = () => {
-        try {
-          window.currentAudio.pause();
-        } catch {}
-        clearInterval(progressTimer);
-        clearTimeout(backupTimer);
-        isPlayingAudio = false;
-        resolve();
-      };
-
-      /* エラー処理 */
-      window.currentAudio.onerror = e => {
-        clearInterval(progressTimer);
-        clearTimeout(backupTimer);
-        isPlayingAudio = false;
-        reject(new Error('音声読み込み失敗'));
-      };
-
-      /* 再生準備完了 → 動的タイマー確定 */
-      window.currentAudio.oncanplaythrough = () => {
-        safeLog('音声 oncanplaythrough', { duration: window.currentAudio.duration });
-
-        /* 動的バックアップ: (音声長 +10 s) ただし最大90 s */
-        const dur =
-          isFinite(window.currentAudio.duration) && window.currentAudio.duration > 0
-            ? Math.min(90, window.currentAudio.duration + 10)
-            : 90;
-
-        backupTimer = setTimeout(() => {
-          safeLog('バックアップタイマー発火', { dur });
-          cleanup();
-        }, dur * 1000);
-
-        /* 再生開始 */
-        isPlayingAudio = true;
-        window.currentAudio
-          .play()
-          .then(() => safeLog('音声再生開始'))
-          .catch(err => {
-            safeLog('音声再生エラー', err);
-            clearTimeout(backupTimer);
-            
-            // 再生失敗時はボタンを表示
-            showPlayButton(url);
-            reject(err);
-          });
-
-        startWatch(); // 進捗監視開始
-      };
-
-      /* 再生正常終了 */
-      window.currentAudio.onended = () => {
-        safeLog('音声再生 onended');
-        cleanup();
-      };
-
-      /* URL 設定してロード */
-      window.currentAudio.src = url;
-      window.currentAudio.load();
-    } catch (err) {
-      isPlayingAudio = false;
-      reject(err);
+      if (error) reject(error);
+      else resolve();
     }
+    signal.addEventListener('abort', cancel, { once: true });
+    audio.onerror = () => finish(new Error('音声読み込み失敗'));
+    audio.onended = cancel;
+    timer = setTimeout(() => finish(new Error('再生開始待ち時間超過')), 15000);
+    audio.onplaying = () => {
+      clearTimeout(timer);
+      const seconds = Number.isFinite(audio.duration) ? Math.min(90, audio.duration + 10) : 90;
+      timer = setTimeout(cancel, seconds * 1000);
+    };
+    audio.src = url;
+    audio.play().catch(finish);
   });
 }
 
@@ -637,78 +622,24 @@ function showPlayButton(url) {
   // オーディオURLをデータ属性として保存（直接アクセス用）
   playButton.dataset.audioUrl = url;
   
-  // iOSに最適化された直接的なクリックハンドラ
-  playButton.addEventListener('click', function(e) {
-    e.preventDefault(); // デフォルト動作を防止
-    
-    // ボタンの状態を更新
-    this.disabled = true;
-    this.textContent = '▶ 再生中...';
-    this.style.backgroundColor = '#999';
-    
-    // クリックから直接AudioContextを作成
+  // タップ操作の直後に再生し、再生中はマイクで自身の回答を拾わない。
+  playButton.addEventListener('click', async e => {
+    e.preventDefault();
+    if (!vadActive || speaking || isPlayingAudio) return;
+    const { signal } = session;
+    playButton.disabled = true;
+    playButton.textContent = '▶ 再生中...';
     try {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
-      ctx.resume().catch(() => {});
-    } catch (e) {
-      // エラーは無視
-    }
-    
-    // 直接Audio要素を作成して再生
-    const audioEl = new Audio();
-    
-    // エラーハンドラ
-    audioEl.onerror = () => {
-      playButton.textContent = '❌ 再生失敗 - もう一度タップ';
-      playButton.style.backgroundColor = '#e74c3c';
+      await playAudio(url);
+      playButton.remove();
+    } catch {
+      playButton.textContent = '再生失敗 - もう一度タップ';
       playButton.disabled = false;
-    };
-    
-    // 再生完了ハンドラ
-    audioEl.onended = () => {
-      playButton.textContent = '✓ 再生完了';
-      playButton.style.backgroundColor = '#27ae60';
-      
-      // 少し待ってから消す
-      setTimeout(() => {
-        playButton.remove();
-      }, 1500);
-    };
-    
-    // バックアップタイマー（再生が進まない場合）
-    const backupTimer = setTimeout(() => {
-      if (audioEl && !audioEl.paused && audioEl.currentTime < 0.5) {
-        playButton.textContent = '⚠️ 再生できません';
-        playButton.style.backgroundColor = '#e67e22';
-        playButton.disabled = false;
-      }
-    }, 5000);
-    
-    // 明示的に音量を設定
-    audioEl.volume = 1.0;
-    
-    // 最初に少し時間をおいてからURLを設定
-    setTimeout(() => {
-      // URLを設定して読み込み
-      audioEl.src = url;
-      audioEl.load();
-      
-      // oncanplaythrough より前に再生を試みる（iOSの制限対応）
-      audioEl.play().catch(err => {
-        safeLog('最初の再生試行エラー', err);
-        
-        // 少し待ってから2回目の試行
-        setTimeout(() => {
-          audioEl.play().catch(err2 => {
-            safeLog('2回目の再生試行エラー', err2);
-            playButton.textContent = '❌ 再生できません - 別の端末でお試しください';
-            playButton.disabled = false;
-          });
-        }, 500);
-      });
-    }, 100);
-  }, { once: false }); // 複数回のクリックを許可
-  
+    } finally {
+      if (active(signal)) listenAfter = performance.now() + 450;
+    }
+  });
+
   // ボタンを追加
   if (replyEl) {
     replyEl.appendChild(playButton);
@@ -719,20 +650,6 @@ function showPlayButton(url) {
     }, 300);
   }
   
-  // 10秒後に音声が再生されていなければ説明文を追加
-  setTimeout(() => {
-    const stillExists = document.body.contains(playButton);
-    if (stillExists && playButton.textContent.includes('再生中')) {
-      const helpText = document.createElement('div');
-      helpText.textContent = 'iOSの制限により音声再生に問題が発生しています。Chromeアプリをお試しください。';
-      helpText.style.color = '#e74c3c';
-      helpText.style.fontSize = '14px';
-      helpText.style.marginTop = '8px';
-      helpText.style.textAlign = 'center';
-      
-      playButton.parentNode.insertBefore(helpText, playButton.nextSibling);
-    }
-  }, 10000);
 }
 
 /* ───────── クイックリンク & UI ───────── */
@@ -750,13 +667,13 @@ function createQuickLinks() {
     b.textContent = t;
     b.className = 'ql';
     b.onclick = () => {
-      recogEl.textContent = `お問合せ内容: ${t}`;
+      if (!vadActive || speaking || isPlayingAudio) return;
       
       // ユーザーインタラクションを保存
       storeUserInteraction(true);
       
       // 処理開始
-      handleAI(t);
+      handleAI(t, session.signal);
     };
     quickLinksEl.appendChild(b);
   });
