@@ -97,18 +97,20 @@ const speechCorrectionDict = {
 
 /* ───────── Whisper 用プロンプト ───────── */
 const KINDERGARTEN_PROMPT =
-  '===== 音声認識コンテキスト：ホザナ幼稚園 入園案内 =====\n' +
-  'この会話はホザナ幼稚園の入園手続き・モンテッソーリ教育に関する Q&A です。\n\n' +
-  '===== 用語ガイド =====\n' +
-  '・「ホザナ幼稚園」は固有名詞です（誤認例: おだな／おさない）。\n' +
-  '・「預かり保育」は園のサービス名です（誤認例: あつかりほいく）。\n' +
-  '・「願書」は入園書類名です（誤認例: がんしょう）。\n' +
-  '・「モンテッソーリ教育」は頻出教育法です（誤認例: モンテストーリー）。\n' +
-  '・「園児数」は幼稚園の在籍人数を表す用語です（誤認例: 延字数／園時数）。\n\n' +
-  '・「園長」は園を運営する校長職です（誤認例: 延長）。\n' +
-  '・「延長保育」は放課後の預かりサービスです（誤認例: 園長保育）。\n\n' +
-  '===== 出力上の禁止事項 =====\n' +
-  '※ 出力テキストに【名前】のような話者ラベルや Speaker タグを付けないでください。\n';
+  'ホザナ幼稚園の入園案内。園長先生、副園長、園児数、願書、見学、預かり保育、延長保育、モンテッソーリ教育、通園バス。';
+
+// 無音時に生成される動画の定型句を文単位で除外。実際の質問は残す。
+function usableTranscript(data) {
+  const segments = data.segments || [];
+  if (segments.length && segments.every(s =>
+    s.no_speech_prob > 0.8 && s.avg_logprob < -1
+  )) return null;
+
+  const outro = /^(?:ご視聴(?:どうも)?ありがとうございま(?:す|した)|(?:高評価(?:と|や|も)?)?チャンネル登録(?:を|も)?(?:よろしく)?お願い(?:いた)?します|チャンネル登録してください)$/u;
+  return (data.text || '').split(/(?<=[。！？!?.\n])/u)
+    .filter(sentence => !outro.test(sentence.normalize('NFKC').replace(/[\s、,。！？!?.「」]/gu, '')))
+    .join('').trim();
+}
 
 /* ───────── 前処理：話者ラベル除去 ───────── */
 function stripSpeakerLabel(text) {
@@ -178,12 +180,13 @@ async function callWhisperAPIWithRetry(audioBuffer, format, maxRetries = 3) {
     try {
       const formData = new FormData();
       formData.append('file', audioBuffer, {
-        filename: 'audio.webm',
+        filename: format?.includes('mp4') ? 'audio.mp4' : 'audio.webm',
         contentType: format || 'audio/webm'
       });
       formData.append('model', 'whisper-1');
       
-      // プロンプトを追加 - 修正: KINDERGARTEN_PROMPTを使用
+      formData.append('language', 'ja');
+      formData.append('response_format', 'verbose_json');
       formData.append('prompt', KINDERGARTEN_PROMPT);
 
       // 修正: formDataからバイナリデータを取得する方法を変更
@@ -231,7 +234,7 @@ function formatResponse(statusCode, headers, data = {}, error = null) {
   const body = { success: statusCode >= 200 && statusCode < 300, ...data };
   if (error) body.error = error;
   if (!body.text && body.stt?.text) body.text = body.stt.text;
-  if (!body.text?.trim()) {
+  if (body.success && !body.text?.trim()) {
     body.success = false;
     body.error = body.error || '認識されたテキストが空です';
     body.text = '認識エラー';
@@ -242,15 +245,6 @@ function formatResponse(statusCode, headers, data = {}, error = null) {
 
 /* ───────── Lambda ハンドラ ───────── */
 export const handler = async (event) => {
-  // 未処理の例外をキャッチするハンドラを追加
-  process.on('unhandledRejection', (error) => {
-    console.error('Unhandled Promise Rejection:', error);
-  });
-  
-  process.on('uncaughtException', (error) => {
-    console.error('Uncaught Exception:', error);
-  });
-
   // STT_PROMPTの指示に従ってリクエストを処理
   console.log(`Processing STT request based on prompt instructions: ${STT_PROMPT.instructions.split('\n')[1]}`);
   
@@ -289,8 +283,13 @@ export const handler = async (event) => {
 
     /* Whisper 呼び出し（リトライロジック付き） */
     const resp = await callWhisperAPIWithRetry(audioBuffer, req.format);
-    let recognized = resp.data.text || '';
-    recognized = stripSpeakerLabel(recognized);        // ← 話者ラベルを除去
+    const recognized = usableTranscript({
+      text: stripSpeakerLabel(resp.data.text || ''),
+      segments: resp.data.segments
+    });
+    if (!recognized) return formatResponse(422, headers, {
+      silence: recognized === null || !resp.data.text?.trim()
+    }, 'もう一度お話しください。');
     const corrected = correctKindergartenTerms(recognized);
 
     return formatResponse(200, headers, {
