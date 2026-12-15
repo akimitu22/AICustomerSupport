@@ -8,6 +8,19 @@ import qandaData from './QandA.json' with { type: 'json' };
 import { speechCorrectionDict, personHintRe } from '../utils/speechMap.js';   
 const kindergartenQA = qandaData.kindergartenQA;
 
+// 質問の文脈はモデルに渡し、回答に残った正式名や質問からの園名の引用だけを整える。
+function formatSchoolName(answer, question) {
+  const text = answer.replace(/(?:ホザナ|ほざな)\s*(?:幼稚園|ようちえん|ヨウチエン)/gu, '当園');
+  return text.replace(
+    /(^|[「『（。、！？\s])([\p{L}\p{N}ー・○〇]{1,24}?\s*(?:幼稚園|ようちえん|ヨウチエン))(?=の|で|は|へ|が|に|を|と|も|から|なら|[」』）、。！？\s]|$)/gu,
+    (match, boundary, name) => {
+      // 「近くの幼稚園」「初めて幼稚園へ」など、修飾語や前の文節は消さない。
+      if (/(?:の|て|は|が|に|で|を|へ|と|も|ある|する|いる|幼稚園)\s*(?:幼稚園|ようちえん|ヨウチエン)$/u.test(name)) return match;
+      return question.includes(name) ? boundary + '当園' : match;
+    }
+  );
+}
+
 export const handler = async function(event, context) {
   // Preflight requestへの対応
   if (event.httpMethod === 'OPTIONS') {
@@ -99,7 +112,8 @@ export const handler = async function(event, context) {
     // QandA情報をコンテキストに変換
     const qaContext = kindergartenQA
       .map(q => `Q: ${q.question}\nA: ${q.answer}`)
-      .join('\n');
+      .join('\n')
+      .replaceAll('ホザナ幼稚園', '当園');
 
     // OpenAI APIにリクエスト
     try {
@@ -159,6 +173,12 @@ ${qaContext}
 - 医療・法律・政治など幼稚園と無関係な内容への回答
 - 「えんじすう（園児数）」を「えんじかず」と読み替えること
 
+## 園名の扱い（すべての回答に適用）
+- 質問に「○○幼稚園」という園名があれば、○○の文字や読みが何であっても当園への質問として扱ってください。「ようちえん」「ヨウチエン」や、園名の途中に空白が入った場合も同様です。
+- その場合、回答では必ず「当園」を使い、「当園では」「当園の」など自然な言い方で答えてください。正しい園名も誤認識された園名も繰り返さず、園名の訂正や聞き返しはしないでください。
+- 質問の要点を保ち、当園のQ&Aだけを根拠に答えてください。他園の情報を推測しないでください。「幼稚園バス」「幼稚園と保育園の違い」など、一般名詞の「幼稚園」は園名と区別してください。
+- 例：「○○幼稚園の見学はできますか」→「当園の見学を受け付けています。このページ上部の見学予約ボタンからお申し込みください。」
+
 ## 📝 特定の回答指示
 - 見学希望者には「このページ上部の見学予約ボタンからお申し込みください」と案内
 - 問い合わせには「ホームページのお問い合わせフォームからどうぞ」と案内
@@ -180,7 +200,7 @@ ${qaContext}
           "Access-Control-Allow-Origin": "*"
         },
         body: JSON.stringify({ 
-          reply, 
+          reply: formatSchoolName(reply, originalText),
           sessionId: sid, 
           stage: 'initial' // ステージ管理はシンプル化
         })
