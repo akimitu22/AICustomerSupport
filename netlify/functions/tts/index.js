@@ -2,14 +2,14 @@
 import fetch from 'node-fetch';
 
 // JSONファイルを動的にインポート
-import kindergartenQAData from './QandA.json' assert { type: 'json' };
+import kindergartenQAData from './QandA.json' with { type: 'json' };
 const kindergartenQA = kindergartenQAData.kindergartenQA;
 
 // 追加するプロンプト情報（実装と連携）
 const TTS_PROMPT = {
   instructions: `
     テキスト読み上げに関する指示:
-    - 園の名前は「ホザナようちえん」と読む
+    - 「当園」は「とうえん」と読む
     - 電話番号は読み上げない
     - 「副園長」は必ず「ふくえんちょう」と読み、「ふくえんまち」とは読まない
     - 「園児数」は必ず「えんじすう」と読み、決して「えんじかず」と読まない
@@ -27,6 +27,7 @@ const CORS = {
 function optimizeJapaneseReading(text) {
   // プロンプトの指示を実装
   return text
+    .replace(/当園/g, 'とうえん')
     .replace(/副園長/g, 'ふくえんちょう')
     .replace(/入園/g, 'にゅうえん')
     .replace(/登園/g, 'とうえん')
