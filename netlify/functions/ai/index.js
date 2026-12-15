@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 
 // JSONファイルから直接QandA情報を読み込み
-import qandaData from './QandA.json' assert { type: 'json' };
+import qandaData from './QandA.json' with { type: 'json' };
 import { speechCorrectionDict, personHintRe } from '../utils/speechMap.js';   
 const kindergartenQA = qandaData.kindergartenQA;
 
@@ -106,7 +106,8 @@ export const handler = async function(event, context) {
       const { data } = await axios.post(
         'https://api.openai.com/v1/chat/completions',
         {
-          model: 'gpt-4o-mini',
+          model: 'gpt-6-luna',
+          reasoning_effort: 'low',
           messages: [
             {
               role: 'system',
@@ -165,8 +166,7 @@ ${qaContext}
             },
             { role: 'user', content: originalText }
           ],
-          max_tokens: 400,
-          temperature: 0.5
+          max_completion_tokens: 2048
         },
         { headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` } }
       );
